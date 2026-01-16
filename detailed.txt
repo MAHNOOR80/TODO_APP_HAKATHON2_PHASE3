@@ -1,0 +1,2492 @@
+# AI Agent and Todo Application Code Details
+
+## Backend AI Agent Files
+
+### backend/src/ai/agent.ts
+```typescript
+import OpenAI from 'openai';
+import { AIConfig } from '../config/ai.config';
+import {
+  AIChatResponse,
+  TaskOperationPlan,
+  AIConversationSession,
+  TaskOperation,
+  IntentType
+} from '../types/ai.types';
+import { AISessionModel } from '../models/ai-session.model';
+
+// --- DEFINITIONS ---
+
+const TOOLS_SCHEMA: OpenAI.Chat.Completions.ChatCompletionTool[] = [
+  {
+    type: "function",
+    function: {
+      name: "create_task",
+      description: "Create a new task. Extract all details like description, priority, tags, and due dates.",
+      parameters: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "The main task title" },
+          description: { type: "string", description: "Any additional details" },
+          priority: { type: "string", enum: ["low", "medium", "high"], description: "Priority level" },
+          due_date: { type: "string", description: "ISO 8601 date string (YYYY-MM-DD)." },
+          category: { type: "string", enum: ["Work", "Personal", "Health", "Finance", "Education"] },
+          tags: { type: "string", description: "Comma separated tags e.g. 'work, urgent'" }
+        },
+        required: ["title"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "delete_task",
+      description: "Delete an existing task immediately by its title.",
+      parameters: {
+        type: "object",
+        properties: {
+          target_title: { type: "string", description: "The title of the task to delete" }
+        },
+        required: ["target_title"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_task",
+      description: "Update details of a task (title, priority, tags) or mark it as complete/incomplete.",
+      parameters: {
+        type: "object",
+        properties: {
+          target_title: { type: "string", description: "The CURRENT title of the task to find" },
+          action: { type: "string", enum: ["update_details", "mark_complete", "mark_incomplete"] },
+          new_title: { type: "string" },
+          new_description: { type: "string" },
+          new_priority: { type: "string", enum: ["low", "medium", "high"] },
+          new_tags: { type: "string", description: "New tags to replace existing ones" },
+          new_due_date: { type: "string" }
+        },
+        required: ["target_title", "action"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_tasks",
+      description: "Search or list tasks.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          priority: { type: "string" },
+          status: { type: "string" }
+        }
+      }
+    }
+  }
+];
+
+export class AI_Agent {
+  constructor(
+    private openaiClient: OpenAI,
+    private config: AIConfig
+  ) {}
+
+  async processChat(message: string, sessionId?: string, userId?: string): Promise<AIChatResponse> {
+    try {
+      // 1. Manage Session
+      const session = await this.getSession(sessionId, userId);
+
+      // 2. Prepare Context
+      const systemPrompt = `
+        You are an intelligent Task Orchestrator.
+        Today's date is ${new Date().toLocaleDateString()}.
+
+        YOUR RULES:
+        1. **Direct Action**: You are authorized to modify tasks immediately.
+        2. **Create**: Extract details like priority/dates/tags.
+           - Example: "Add urgent task #work" -> priority: high, tags: "work"
+        3. **Delete**: If user says delete, do it immediately.
+        4. **Dates**: Convert "tomorrow", "next friday" to YYYY-MM-DD.
+      `;
+
+      // 3. Call OpenRouter
+      const completion = await this.openaiClient.chat.completions.create({
+        model: this.config.modelName || 'meta-llama/llama-3.3-70b-instruct:free',
+        messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: message }
+        ],
+        tools: TOOLS_SCHEMA,
+        tool_choice: "auto",
+      });
+
+      const responseMessage = completion.choices[0].message;
+      let actionPlan: TaskOperationPlan[] = [];
+      let responseText = responseMessage.content || "Processed.";
+      let detectedIntentType = IntentType.UNKNOWN;
+
+      const requiresConfirmation = false;
+
+      // 4. Handle Tool Calls
+      if (responseMessage.tool_calls) {
+        for (const toolCall of responseMessage.tool_calls) {
+          const args = JSON.parse(toolCall.function.arguments);
+          const toolName = toolCall.function.name;
+
+          // --- CREATE ---
+          if (toolName === 'create_task') {
+            detectedIntentType = IntentType.CREATE_TASK;
+
+            // Handle Tags: Convert "tag1, tag2" string to array ["tag1", "tag2"]
+            let tagsArray: string[] = [];
+            if (args.tags) {
+                // Remove # symbol if user/AI added it, and split by comma
+                tagsArray = args.tags.split(',').map((t: string) => t.trim().replace(/^#/, ''));
+            }
+
+            const payload: any = {
+              title: args.title,
+              priority: args.priority || 'medium',
+              completed: false,
+              tags: tagsArray // Send array to backend
+            };
+            if (args.description) payload.description = args.description;
+            if (args.due_date) payload.dueDate = args.due_date;
+            if (args.category) payload.category = args.category;
+
+            actionPlan.push({
+              operation: TaskOperation.CREATE,
+              endpoint: '/tasks',
+              method: 'POST',
+              payload: payload
+            });
+
+            responseText = `I've added "**${args.title}**"`;
+            if (tagsArray.length > 0) responseText += ` with tags: ${tagsArray.join(', ')}`;
+            responseText += `.`;
+          }
+
+          // --- DELETE (Uses Magic Endpoint) ---
+          else if (toolName === 'delete_task') {
+            detectedIntentType = IntentType.DELETE_TASK;
+
+            const target = args.target_title;
+            const safeTarget = encodeURIComponent(target);
+
+            actionPlan.push({
+                operation: TaskOperation.DELETE,
+                // Points to the new route that finds by title
+                endpoint: `/tasks/by-title?title=${safeTarget}`,
+                method: 'DELETE'
+            });
+            responseText = `Done. I've deleted "**${target}**" from your list. 🗑️`;
+          }
+
+          // --- UPDATE / COMPLETE (Uses Magic Endpoints) ---
+          else if (toolName === 'update_task') {
+            const target = args.target_title;
+            const safeTarget = encodeURIComponent(target);
+
+            if (args.action === 'mark_complete') {
+                detectedIntentType = IntentType.MARK_COMPLETE;
+                actionPlan.push({
+                    operation: TaskOperation.MARK_COMPLETE,
+                    endpoint: `/tasks/by-title/complete?title=${safeTarget}`,
+                    method: 'PATCH'
+                });
+                responseText = `Marked "**${target}**" as complete. ✅`;
+            }
+            else if (args.action === 'mark_incomplete') {
+                detectedIntentType = IntentType.MARK_INCOMPLETE;
+                actionPlan.push({
+                    operation: TaskOperation.MARK_INCOMPLETE,
+                    endpoint: `/tasks/by-title/incomplete?title=${safeTarget}`,
+                    method: 'PATCH'
+                });
+                responseText = `Marked "**${target}**" as incomplete.`;
+            }
+            else if (args.action === 'update_details') {
+                detectedIntentType = IntentType.UPDATE_TASK;
+
+                const updatePayload: any = {};
+                if (args.new_title) updatePayload.title = args.new_title;
+                if (args.new_description) updatePayload.description = args.new_description;
+                if (args.new_priority) updatePayload.priority = args.new_priority;
+                if (args.new_due_date) updatePayload.dueDate = args.new_due_date;
+                if (args.new_tags) {
+                    updatePayload.tags = args.new_tags.split(',').map((t: string) => t.trim().replace(/^#/, ''));
+                }
+
+                actionPlan.push({
+                    operation: TaskOperation.UPDATE,
+                    endpoint: `/tasks/by-title?title=${safeTarget}`,
+                    method: 'PUT',
+                    payload: updatePayload
+                });
+                responseText = `Updated details for "**${target}**". 📝`;
+            }
+          }
+
+          // --- SEARCH ---
+          else if (toolName === 'search_tasks') {
+            detectedIntentType = IntentType.SEARCH_TASKS;
+            const params = new URLSearchParams();
+            if (args.query) params.append('search', args.query);
+            if (args.priority) params.append('priority', args.priority);
+            if (args.status) params.append('status', args.status);
+
+            actionPlan.push({
+                operation: TaskOperation.SEARCH,
+                endpoint: `/tasks?${params.toString()}`,
+                method: 'GET'
+            });
+            responseText = "Here are your tasks.";
+          }
+        }
+      }
+
+      // 5. Update Session
+      session.lastActiveAt = new Date();
+      session.context.lastIntent = detectedIntentType;
+      await AISessionModel.update(session);
+
+      return {
+        success: true,
+        data: {
+          responseText,
+          requiresConfirmation,
+          actionPlan,
+          detectedIntent: {
+            type: detectedIntentType,
+            confidence: 1.0,
+            parameters: {}
+          }
+        }
+      };
+
+    } catch (error) {
+      console.error('AI Agent Error:', error);
+      return {
+        success: false,
+        error: {
+          code: 'AI_PROCESSING_ERROR',
+          message: 'Failed to process AI request'
+        }
+      };
+    }
+  }
+
+  private async getSession(sessionId?: string, userId?: string): Promise<AIConversationSession> {
+    if (sessionId) {
+      const existingSession = await AISessionModel.get(sessionId);
+      if (existingSession) return existingSession;
+    }
+    return await AISessionModel.create(userId || 'anonymous', sessionId);
+  }
+}
+```
+
+### backend/src/types/ai.types.ts
+```typescript
+/**
+ * AI Types Module
+ * Defines TypeScript interfaces for AI-related data structures
+ */
+
+// Enum for different types of user intents
+export enum IntentType {
+  CREATE_TASK = 'CREATE_TASK',
+  UPDATE_TASK = 'UPDATE_TASK',
+  DELETE_TASK = 'DELETE_TASK',
+  SEARCH_TASKS = 'SEARCH_TASKS',
+  MARK_COMPLETE = 'MARK_COMPLETE',
+  MARK_INCOMPLETE = 'MARK_INCOMPLETE',
+  SET_PRIORITY = 'SET_PRIORITY',
+  SET_DUE_DATE = 'SET_DUE_DATE',
+  SET_REMINDER = 'SET_REMINDER',
+  CREATE_RECURRING_TASK = 'CREATE_RECURRING_TASK',
+  GREETING = 'GREETING',
+  UNKNOWN = 'UNKNOWN'
+}
+
+// Enum for priority levels
+export enum PriorityLevel {
+  HIGH = 'HIGH',
+  MEDIUM = 'MEDIUM',
+  LOW = 'LOW'
+}
+
+// Enum for recurrence patterns
+export enum RecurrencePattern {
+  DAILY = 'DAILY',
+  WEEKLY = 'WEEKLY',
+  MONTHLY = 'MONTHLY'
+}
+
+// Enum for task operation types
+export enum TaskOperation {
+  CREATE = 'CREATE',
+  UPDATE = 'UPDATE',
+  DELETE = 'DELETE',
+  SEARCH = 'SEARCH',
+  MARK_COMPLETE = 'MARK_COMPLETE',
+  MARK_INCOMPLETE = 'MARK_INCOMPLETE'
+}
+
+// Interface for extracted parameters from user input
+export interface ExtractedParameters {
+  taskTitle?: string;
+  taskDescription?: string;
+  taskId?: string;
+  priority?: PriorityLevel;
+  dueDate?: string; // ISO date string
+  category?: string;
+  tags?: string[];
+  recurrencePattern?: RecurrencePattern;
+  reminderOffset?: number; // minutes before due date
+}
+
+// Interface for detected user intent
+export interface UserIntent {
+  type: IntentType;
+  confidence: number; // 0-1 scale
+  parameters: ExtractedParameters;
+}
+
+// Interface for AI response structure
+export interface AIResponse {
+  id: string;
+  sessionId: string;
+  userInput: string;
+  detectedIntent: UserIntent;
+  actionPlan: TaskOperationPlan[];
+  responseText: string;
+  requiresConfirmation: boolean;
+  timestamp: Date;
+}
+
+// Interface for a planned task operation
+export interface TaskOperationPlan {
+  operation: TaskOperation;
+  endpoint: string;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  payload?: any;
+}
+
+// Interface for AI conversation session
+export interface AIConversationSession {
+  sessionId: string;
+  userId: string;
+  context: {
+    recentTasks?: string[]; // IDs of recently referenced tasks
+    lastIntent?: IntentType;
+    pendingConfirmation?: boolean;
+  };
+  createdAt: Date;
+  lastActiveAt: Date;
+  expiresAt: Date;
+}
+
+// Interface for AI chat request
+export interface AIChatRequest {
+  message: string;
+  sessionId?: string;
+}
+
+// Interface for AI chat response
+export interface AIChatResponse {
+  success: boolean;
+  data?: {
+    responseText: string;
+    requiresConfirmation: boolean;
+    actionPlan: TaskOperationPlan[];
+    detectedIntent: UserIntent;
+  };
+  error?: {
+    code: string;
+    message: string;
+  };
+}
+```
+
+### backend/src/models/ai-session.model.ts
+```typescript
+/**
+ * AI Session Model
+ * Represents an AI conversation session with context and memory
+ */
+
+import {
+  AIConversationSession,
+  IntentType
+} from '../types/ai.types';
+
+/**
+ * In-memory session store for demonstration purposes
+ * In a production environment, this would use Redis, database, or other persistent storage
+ */
+class InMemorySessionStore {
+  private sessions: Map<string, AIConversationSession> = new Map();
+  private readonly cleanupInterval: number = 300000; // 5 minutes
+  private cleanupTimer: NodeJS.Timeout | null = null;
+
+  constructor() {
+    this.startCleanupTimer();
+  }
+
+  async get(sessionId: string): Promise<AIConversationSession | null> {
+    const session = this.sessions.get(sessionId) || null;
+
+    // Check if session is expired and clean it up if needed
+    if (session && session.expiresAt && new Date() > new Date(session.expiresAt)) {
+      await this.delete(sessionId);
+      return null;
+    }
+
+    return session;
+  }
+
+  async set(session: AIConversationSession): Promise<void> {
+    this.sessions.set(session.sessionId, session);
+  }
+
+  async delete(sessionId: string): Promise<void> {
+    this.sessions.delete(sessionId);
+  }
+
+  async update(session: AIConversationSession): Promise<void> {
+    // Update last active timestamp
+    session.lastActiveAt = new Date();
+    this.sessions.set(session.sessionId, session);
+  }
+
+  /**
+   * Start periodic cleanup of expired sessions
+   */
+  private startCleanupTimer(): void {
+    this.cleanupTimer = setInterval(() => {
+      this.cleanupExpiredSessionsSync();
+    }, this.cleanupInterval);
+  }
+
+  /**
+   * Cleanup expired sessions synchronously
+   */
+  cleanupExpiredSessionsSync(): void {
+    const now = new Date();
+    for (const [sessionId, session] of this.sessions.entries()) {
+      if (session.expiresAt && now > new Date(session.expiresAt)) {
+        this.sessions.delete(sessionId);
+      }
+    }
+  }
+
+  /**
+   * Stop the cleanup timer
+   */
+  stopCleanupTimer(): void {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+  }
+}
+
+// Initialize the session store
+export const aiSessionStore = new InMemorySessionStore();
+
+/**
+ * AI Session Model
+ * Manages conversation session lifecycle and context
+ */
+export class AISessionModel {
+  /**
+   * Create a new AI conversation session
+   */
+  static async create(userId: string, sessionId?: string): Promise<AIConversationSession> {
+    const actualSessionId = sessionId || `sess_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+
+    const session: AIConversationSession = {
+      sessionId: actualSessionId,
+      userId,
+      context: {
+        recentTasks: [],
+        lastIntent: undefined,
+        pendingConfirmation: false
+      },
+      createdAt: new Date(),
+      lastActiveAt: new Date(),
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000) // 24 hours
+    };
+
+    await aiSessionStore.set(session);
+    return session;
+  }
+
+  /**
+   * Get an existing AI conversation session
+   */
+  static async get(sessionId: string): Promise<AIConversationSession | null> {
+    return await aiSessionStore.get(sessionId);
+  }
+
+  /**
+   * Update an existing AI conversation session
+   */
+  static async update(session: AIConversationSession): Promise<AIConversationSession> {
+    session.lastActiveAt = new Date();
+    await aiSessionStore.update(session);
+    return session;
+  }
+
+  /**
+   * Delete an AI conversation session
+   */
+  static async delete(sessionId: string): Promise<void> {
+    await aiSessionStore.delete(sessionId);
+  }
+
+  /**
+   * Add a task ID to the recent tasks context
+   */
+  static async addRecentTask(sessionId: string, taskId: string): Promise<void> {
+    const session = await this.get(sessionId);
+    if (!session) {
+      throw new Error(`Session ${sessionId} not found`);
+    }
+
+    // Add task to recent tasks, keeping only the last 5
+    session.context.recentTasks = [taskId, ...(session.context.recentTasks || [])].slice(0, 5);
+    await this.update(session);
+  }
+
+  /**
+   * Update the last intent for the session
+   */
+  static async updateLastIntent(sessionId: string, intentType: string): Promise<void> {
+    const session = await this.get(sessionId);
+    if (!session) {
+      throw new Error(`Session ${sessionId} not found`);
+    }
+
+    session.context.lastIntent = intentType as IntentType;
+    await this.update(session);
+  }
+
+  /**
+   * Set pending confirmation status
+   */
+  static async setPendingConfirmation(sessionId: string, pending: boolean): Promise<void> {
+    const session = await this.get(sessionId);
+    if (!session) {
+      throw new Error(`Session ${sessionId} not found`);
+    }
+
+    session.context.pendingConfirmation = pending;
+    await this.update(session);
+  }
+
+  /**
+   * Clean up expired sessions
+   */
+  static async cleanupExpiredSessions(): Promise<void> {
+    aiSessionStore.cleanupExpiredSessionsSync();
+  }
+
+  /**
+   * Shutdown the session store gracefully
+   */
+  static async shutdown(): Promise<void> {
+    aiSessionStore.stopCleanupTimer();
+  }
+}
+```
+
+### backend/src/config/ai.config.ts
+```typescript
+import OpenAI from 'openai';
+
+export interface AIConfig {
+  apiKey: string;
+  baseURL: string;
+  modelName: string;
+  temperature: number;
+  maxTokens: number;
+  timeout: number;
+}
+
+const DEFAULT_AI_CONFIG: AIConfig = {
+  apiKey: process.env.OPENROUTER_API_KEY || process.env.OPENAI_API_KEY || '',
+  // KEY CHANGE: Point to OpenRouter
+  baseURL: process.env.AI_BASE_URL || 'https://openrouter.ai/api/v1',
+  // KEY CHANGE: Use the model that is working for you in Python
+  modelName: process.env.AI_MODEL_NAME || 'meta-llama/llama-3.3-70b-instruct:free',
+  temperature: parseFloat(process.env.AI_TEMPERATURE || '0.7'),
+  maxTokens: parseInt(process.env.AI_MAX_TOKENS || '1000', 10),
+  timeout: parseInt(process.env.AI_TIMEOUT || '30000', 10),
+};
+
+export function getAIConfig(): AIConfig {
+  const config = { ...DEFAULT_AI_CONFIG };
+  if (!config.apiKey) {
+    console.warn('Warning: AI API key is missing. Set OPENROUTER_API_KEY.');
+  }
+  return config;
+}
+
+export function initializeOpenAIClient(): OpenAI {
+  const config = getAIConfig();
+  return new OpenAI({
+    apiKey: config.apiKey,
+    baseURL: config.baseURL,
+    // KEY CHANGE: OpenRouter requires these specific headers
+    defaultHeaders: {
+      "HTTP-Referer": "http://localhost:3000",
+      "X-Title": "Todo AI Assistant",
+    }
+  });
+}
+
+export const aiConfig = getAIConfig();
+export default aiConfig;
+```
+
+### backend/src/routes/ai.routes.ts
+```typescript
+import express, { Request, Response, Router } from 'express';
+import { aiConfig, initializeOpenAIClient } from '../config/ai.config';
+import { AIChatRequest, AIChatResponse } from '../types/ai.types';
+import { AI_Agent } from '../ai/agent';
+import { requireAuth } from '../middleware/auth.middleware';
+import { aiRateLimiter, validateAIChatInput, sanitizeAIResponse } from '../middleware/ai-security.middleware';
+
+// Initialize the AI agent
+const aiAgent = new AI_Agent(initializeOpenAIClient(), aiConfig);
+
+const router: Router = express.Router();
+
+/**
+ * POST /api/v1/ai/chat
+ * Process natural language input for todo management
+ */
+router.post('/chat', requireAuth, aiRateLimiter, validateAIChatInput, async (req: Request, res: Response) => {
+  try {
+    const { message, sessionId }: AIChatRequest = req.body;
+
+    // Process the AI chat request
+    const result: AIChatResponse = await aiAgent.processChat(message, sessionId, req.userId);
+
+    // Sanitize the response before sending
+    const sanitizedResult = sanitizeAIResponse(result);
+    res.status(200).json(sanitizedResult);
+  } catch (error) {
+    console.error('AI Chat Error:', error);
+
+    res.status(500).json({
+      success: false,
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: 'An error occurred processing your request'
+      }
+    });
+  }
+});
+
+export default router;
+```
+
+### backend/src/middleware/ai-security.middleware.ts
+```typescript
+import { Request, Response, NextFunction } from 'express';
+import rateLimit from 'express-rate-limit';
+
+// Rate limiter for AI endpoints - limit to 100 requests per 15 minutes per IP
+export const aiRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100, // Limit each IP to 100 requests per windowMs
+  message: {
+    error: {
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: 'Too many requests from this IP, please try again later.'
+    }
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Rate limiter for sensitive operations like task deletion - limit to 10 requests per 15 minutes per IP
+export const aiSensitiveRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10, // Limit each IP to 10 sensitive requests per windowMs
+  message: {
+    error: {
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: 'Too many sensitive requests from this IP, please try again later.'
+    }
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Input validation middleware for AI chat requests
+export const validateAIChatInput = (req: Request, res: Response, next: NextFunction) => {
+  const { message, sessionId } = req.body;
+
+  // Validate message exists and is not empty
+  if (!message || typeof message !== 'string') {
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: 'Message is required and must be a string'
+      }
+    });
+    return; // Explicit return to satisfy TypeScript
+  }
+
+  // Sanitize the message input - remove potentially harmful content
+  const sanitizedMessage = message.trim().substring(0, 1000); // Limit length to 1000 characters
+  req.body.message = sanitizedMessage;
+
+  // Validate session ID format if provided (should be alphanumeric with optional hyphens/underscores)
+  if (sessionId && (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(sessionId))) {
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'INVALID_SESSION_ID',
+        message: 'Session ID must be a valid alphanumeric string with optional hyphens or underscores'
+      }
+    });
+    return; // Explicit return to satisfy TypeScript
+  }
+
+  next();
+};
+
+// Validate confirmation actions
+export const validateConfirmationInput = (req: Request, res: Response, next: NextFunction) => {
+  const { sessionId, actionId } = req.body;
+
+  if (!sessionId || typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) {
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'INVALID_SESSION_ID',
+        message: 'Valid session ID is required'
+      }
+    });
+    return; // Explicit return to satisfy TypeScript
+  }
+
+  if (!actionId || typeof actionId !== 'string') {
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'INVALID_ACTION_ID',
+        message: 'Valid action ID is required'
+      }
+    });
+    return; // Explicit return to satisfy TypeScript
+  }
+
+  next();
+};
+
+// Sanitize AI response to prevent potential injection issues
+export const sanitizeAIResponse = (response: any): any => {
+  if (typeof response !== 'object' || response === null) {
+    return response;
+  }
+
+  // Create a sanitized copy of the response
+  const sanitized = JSON.parse(JSON.stringify(response));
+
+  // Sanitize response text if it exists
+  if (sanitized.data && sanitized.data.responseText) {
+    // Remove potentially harmful content from response text
+    sanitized.data.responseText = sanitized.data.responseText
+      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '') // Remove script tags
+      .replace(/javascript:/gi, '') // Remove javascript: protocol
+      .replace(/vbscript:/gi, '') // Remove vbscript: protocol
+      .substring(0, 5000); // Limit response length
+  }
+
+  return sanitized;
+};
+```
+
+### backend/src/index.ts
+```typescript
+import express, { Express } from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import cookieParser from 'cookie-parser';
+import apiRoutes from './routes/index';
+import { errorHandler, notFoundHandler } from './middleware/error.middleware';
+import { testDatabaseConnection } from './config/database.config';
+
+// Load environment variables
+dotenv.config();
+
+const app: Express = express();
+const PORT = process.env['PORT'] || 3000;
+
+// --- CHANGED SECTION START ---
+// Define allowed origins (Localhost + Your Vercel Production URL)
+const allowedOrigins = [
+  'http://localhost:5173',
+  'https://todo-app-hakathon-2-phase-2.vercel.app' // Your specific Vercel URL from config
+];
+
+// If an environment variable is set, add it to the allowed list
+if (process.env.CORS_ORIGIN) {
+  allowedOrigins.push(process.env.CORS_ORIGIN);
+}
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow requests with no origin (like mobile apps or curl requests)
+      if (!origin) return callback(null, true);
+
+      if (allowedOrigins.indexOf(origin) !== -1) {
+        return callback(null, true);
+      } else {
+        const msg = `The CORS policy for this site does not allow access from the specified Origin: ${origin}`;
+        return callback(new Error(msg), false);
+      }
+    },
+    credentials: true, // Allow cookies for session-based auth
+  })
+);
+// --- CHANGED SECTION END ---
+
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(cookieParser());
+
+// API Routes (all under /api/v1/)
+app.use('/api/v1', apiRoutes);
+
+// Root health check
+app.get('/', (_req, res) => {
+  res.json({
+    success: true,
+    data: {
+      message: 'Todo API Server - Phase 2',
+      version: '2.0.0',
+      status: 'running',
+    },
+  });
+});
+
+// Error Handling
+app.use(notFoundHandler);
+app.use(errorHandler);
+
+// Start server
+async function startServer(): Promise<void> {
+  try {
+    // Test database connection
+    const dbConnected = await testDatabaseConnection();
+
+    if (!dbConnected) {
+      console.warn('Warning: Database connection failed. Server will start but database operations will fail.');
+      console.warn('Please ensure DATABASE_URL is set in .env and Neon PostgreSQL is accessible.');
+    }
+
+    app.listen(PORT, () => {
+      console.log(`✅ Server running on http://localhost:${PORT}`);
+      console.log(`📚 API base URL: http://localhost:${PORT}/api/v1`);
+      console.log(`🌍 CORS enabled for: ${allowedOrigins.join(', ')}`); // Log all allowed origins
+      console.log(`📊 Health check: http://localhost:${PORT}/api/v1/health`);
+
+      if (dbConnected) {
+        console.log('✅ Database connection: OK');
+      } else {
+        console.log('⚠️  Database connection: FAILED (see warning above)');
+      }
+    });
+
+  } catch (error) {
+    console.error('Failed to start server:', error);
+    process.exit(1);
+  }
+}
+
+// Handle graceful shutdown
+process.on('SIGTERM', () => {
+  console.log('SIGTERM received, shutting down gracefully...');
+  process.exit(0);
+});
+
+process.on('SIGINT', () => {
+  console.log('SIGINT received, shutting down gracefully...');
+  process.exit(0);
+});
+
+startServer();
+```
+
+### backend/src/routes/tasks.routes.ts
+```typescript
+import { Router, Request, Response } from 'express';
+import { requireAuth } from '../middleware/auth.middleware';
+import { validate } from '../middleware/validate.middleware';
+import { createTaskSchema, updateTaskSchema } from '../validators/task.validator';
+import { successResponse, errorResponse } from '../utils/response.utils';
+import { toTaskResponse } from '../models/task.model';
+import * as taskService from '../services/task.service';
+import { Task } from '../models/task.model';
+
+/**
+ * Task Routes
+ * All task CRUD operations (requires authentication)
+ */
+
+const router = Router();
+
+// All task routes require authentication
+router.use(requireAuth);
+
+// --- HELPER: Find task by title ---
+async function findTaskByTitle(userId: string, title: string): Promise<Task | null> {
+  // We search for tasks with a flexible search term
+  const allTasks = await taskService.getTasks(userId, { search: title });
+  // Then we look for an exact (case-insensitive) match to be safe
+  return allTasks.find(t => t.title.toLowerCase() === title.toLowerCase()) || null;
+}
+
+// --- STANDARD GET / POST ---
+
+/**
+ * GET /api/v1/tasks
+ * Get all user tasks with optional filters
+ */
+router.get('/', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const filters = {
+      search: req.query.search as string | undefined,
+      completed: req.query.completed === 'true' ? true : req.query.completed === 'false' ? false : undefined,
+      priority: req.query.priority as string | undefined,
+      tag: req.query.tag as string | undefined,
+      sort: req.query.sort as string | undefined,
+      order: req.query.order as string | undefined,
+    };
+
+    const tasks = await taskService.getTasks(userId, filters);
+    const taskResponses = tasks.map(toTaskResponse);
+
+    res.status(200).json(successResponse(taskResponses));
+  } catch (error) {
+    console.error('Get tasks error:', error);
+    res.status(500).json(errorResponse('GET_TASKS_FAILED', 'Failed to get tasks'));
+  }
+});
+
+/**
+ * POST /api/v1/tasks
+ * Create new task
+ */
+router.post('/', validate(createTaskSchema), async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const task = await taskService.createTask(userId, req.body);
+
+    res.status(201).json(successResponse(toTaskResponse(task)));
+  } catch (error) {
+    console.error('Create task error:', error);
+    res.status(500).json(errorResponse('CREATE_TASK_FAILED', 'Failed to create task'));
+  }
+});
+
+// --- MAGIC ENDPOINTS FOR AI (Must come BEFORE /:id) ---
+
+/**
+ * DELETE /api/v1/tasks/by-title
+ * Delete a task by looking up its title
+ */
+router.delete('/by-title', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const title = req.query.title as string;
+
+    if (!title) {
+        res.status(400).json(errorResponse('MISSING_TITLE', 'Title query param required'));
+        return;
+    }
+
+    const task = await findTaskByTitle(userId, title);
+    if (!task) {
+        res.status(404).json(errorResponse('TASK_NOT_FOUND', `Task "${title}" not found`));
+        return;
+    }
+
+    const deleted = await taskService.deleteTask(task.id, userId);
+    res.status(200).json(successResponse({ deleted: true, title }));
+  } catch (error) {
+    console.error('Delete by title error:', error);
+    res.status(500).json(errorResponse('DELETE_FAILED', 'Failed to delete task'));
+  }
+});
+
+/**
+ * PATCH /api/v1/tasks/by-title/complete
+ */
+router.patch('/by-title/complete', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const title = req.query.title as string;
+
+    if (!title) {
+        res.status(400).json(errorResponse('MISSING_TITLE', 'Title required'));
+        return;
+    }
+
+    const task = await findTaskByTitle(userId, title);
+    if (!task) {
+        res.status(404).json(errorResponse('TASK_NOT_FOUND', `Task "${title}" not found`));
+        return;
+    }
+
+    const updated = await taskService.markComplete(task.id, userId);
+    res.status(200).json(successResponse(toTaskResponse(updated!)));
+  } catch (error) {
+    res.status(500).json(errorResponse('UPDATE_FAILED', 'Failed to mark complete'));
+  }
+});
+
+/**
+ * PATCH /api/v1/tasks/by-title/incomplete
+ */
+router.patch('/by-title/incomplete', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const title = req.query.title as string;
+
+    if (!title) {
+        res.status(400).json(errorResponse('MISSING_TITLE', 'Title required'));
+        return;
+    }
+
+    const task = await findTaskByTitle(userId, title);
+    if (!task) {
+        res.status(404).json(errorResponse('TASK_NOT_FOUND', `Task "${title}" not found`));
+        return;
+    }
+
+    const updated = await taskService.markIncomplete(task.id, userId);
+    res.status(200).json(successResponse(toTaskResponse(updated!)));
+  } catch (error) {
+    res.status(500).json(errorResponse('UPDATE_FAILED', 'Failed to mark incomplete'));
+  }
+});
+
+/**
+ * PUT /api/v1/tasks/by-title
+ * Update details like tags, priority, etc using title lookup
+ */
+router.put('/by-title', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const currentTitle = req.query.title as string;
+
+    if (!currentTitle) {
+        res.status(400).json(errorResponse('MISSING_TITLE', 'Title required'));
+        return;
+    }
+
+    const task = await findTaskByTitle(userId, currentTitle);
+    if (!task) {
+        res.status(404).json(errorResponse('TASK_NOT_FOUND', `Task "${currentTitle}" not found`));
+        return;
+    }
+
+    const updated = await taskService.updateTask(task.id, userId, req.body);
+    res.status(200).json(successResponse(toTaskResponse(updated!)));
+  } catch (error) {
+    res.status(500).json(errorResponse('UPDATE_FAILED', 'Failed to update task'));
+  }
+});
+
+// --- EXISTING ID-BASED ENDPOINTS ---
+
+/**
+ * GET /api/v1/tasks/:id
+ * Get single task by ID
+ */
+router.get('/:id', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const taskId = req.params.id;
+
+    const task = await taskService.getTaskById(taskId, userId);
+
+    if (!task) {
+      res.status(404).json(errorResponse('TASK_NOT_FOUND', 'Task not found'));
+      return;
+    }
+
+    res.status(200).json(successResponse(toTaskResponse(task)));
+  } catch (error) {
+    console.error('Get task error:', error);
+    res.status(500).json(errorResponse('GET_TASK_FAILED', 'Failed to get task'));
+  }
+});
+
+/**
+ * PUT /api/v1/tasks/:id
+ * Update task
+ */
+router.put('/:id', validate(updateTaskSchema), async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const taskId = req.params.id;
+
+    const task = await taskService.updateTask(taskId, userId, req.body);
+
+    if (!task) {
+      res.status(404).json(errorResponse('TASK_NOT_FOUND', 'Task not found'));
+      return;
+    }
+
+    res.status(200).json(successResponse(toTaskResponse(task)));
+  } catch (error) {
+    console.error('Update task error:', error);
+    res.status(500).json(errorResponse('UPDATE_TASK_FAILED', 'Failed to update task'));
+  }
+});
+
+/**
+ * DELETE /api/v1/tasks/:id
+ * Delete task
+ */
+router.delete('/:id', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const taskId = req.params.id;
+
+    const deleted = await taskService.deleteTask(taskId, userId);
+
+    if (!deleted) {
+      res.status(404).json(errorResponse('TASK_NOT_FOUND', 'Task not found'));
+      return;
+    }
+
+    res.status(200).json(successResponse({ deleted: true, id: taskId }));
+  } catch (error) {
+    console.error('Delete task error:', error);
+    res.status(500).json(errorResponse('DELETE_TASK_FAILED', 'Failed to delete task'));
+  }
+});
+
+/**
+ * PATCH /api/v1/tasks/:id/complete
+ * Mark task as complete
+ */
+router.patch('/:id/complete', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const taskId = req.params.id;
+
+    const task = await taskService.markComplete(taskId, userId);
+
+    if (!task) {
+      res.status(404).json(errorResponse('TASK_NOT_FOUND', 'Task not found'));
+      return;
+    }
+
+    res.status(200).json(successResponse(toTaskResponse(task)));
+  } catch (error) {
+    console.error('Mark complete error:', error);
+    res.status(500).json(errorResponse('MARK_COMPLETE_FAILED', 'Failed to mark task complete'));
+  }
+});
+
+/**
+ * PATCH /api/v1/tasks/:id/incomplete
+ * Mark task as incomplete
+ */
+router.patch('/:id/incomplete', async (req: Request, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const taskId = req.params.id;
+
+    const task = await taskService.markIncomplete(taskId, userId);
+
+    if (!task) {
+      res.status(404).json(errorResponse('TASK_NOT_FOUND', 'Task not found'));
+      return;
+    }
+
+    res.status(200).json(successResponse(toTaskResponse(task)));
+  } catch (error) {
+    console.error('Mark incomplete error:', error);
+    res.status(500).json(errorResponse('MARK_INCOMPLETE_FAILED', 'Failed to mark task incomplete'));
+  }
+});
+
+export default router;
+```
+
+### backend/src/routes/auth.routes.ts
+```typescript
+import { Router, Request, Response } from 'express';
+import bcrypt from 'bcrypt';
+import { validate } from '../middleware/validate.middleware';
+import { signupSchema, signinSchema } from '../validators/auth.validator';
+import { successResponse, errorResponse } from '../utils/response.utils';
+import { toUserResponse } from '../models/user.model';
+import * as userRepository from '../repositories/user.repository';
+import { randomUUID } from 'crypto';
+
+/**
+ * Authentication Routes
+ * Handles user signup, signin, and signout
+ */
+
+const router = Router();
+
+// Simple in-memory session store for Phase 2 foundation
+// TODO: Replace with Better Auth in production
+const sessions = new Map<string, { userId: string; email: string }>();
+
+/**
+ * POST /api/v1/auth/signup
+ * Create new user account
+ */
+router.post('/signup', validate(signupSchema), async (req: Request, res: Response) => {
+  try {
+    const { email, password, name } = req.body;
+
+    // Check if email already exists
+    const exists = await userRepository.emailExists(email);
+    if (exists) {
+      res.status(400).json(errorResponse('EMAIL_EXISTS', 'Email already registered'));
+      return;
+    }
+
+    // Hash password with bcrypt
+    const saltRounds = 10;
+    console.log('🔐 Hashing password...');
+    console.log('   Original password length:', password.length);
+    const hashedPassword = await bcrypt.hash(password, saltRounds);
+    console.log('   Hashed password:', hashedPassword.substring(0, 30) + '...');
+    console.log('   Hash length:', hashedPassword.length);
+    console.log('   Is bcrypt hash:', hashedPassword.startsWith('$2b$'));
+
+    // Create user
+    const user = await userRepository.createUser(email, hashedPassword, name);
+
+    // Create session
+    const sessionId = randomUUID();
+    sessions.set(sessionId, { userId: user.id, email: user.email });
+
+    // Set session cookie
+    res.cookie('todo_session', sessionId, {
+      httpOnly: true,
+      secure: process.env['NODE_ENV'] === 'production',
+      sameSite: process.env['NODE_ENV'] === 'production' ? 'none' : 'lax', // 'none' required for cross-origin in production
+      maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
+    });
+
+    res.status(201).json(successResponse(toUserResponse(user)));
+  } catch (error) {
+    console.error('Signup error:', error);
+    res.status(500).json(errorResponse('SIGNUP_FAILED', 'Failed to create account'));
+  }
+});
+
+/**
+ * POST /api/v1/auth/signin
+ * Sign in existing user
+ */
+router.post('/signin', validate(signinSchema), async (req: Request, res: Response) => {
+  try {
+    const { email, password } = req.body;
+
+    // Find user by email
+    const user = await userRepository.findByEmail(email);
+    if (!user) {
+      res.status(401).json(errorResponse('INVALID_CREDENTIALS', 'Invalid email or password'));
+      return;
+    }
+
+    // Verify password with bcrypt
+    const isValidPassword = await bcrypt.compare(password, user.password);
+
+    if (!isValidPassword) {
+      res.status(401).json(errorResponse('INVALID_CREDENTIALS', 'Invalid email or password'));
+      return;
+    }
+
+    // Create session
+    const sessionId = randomUUID();
+    sessions.set(sessionId, { userId: user.id, email: user.email });
+
+    // Set session cookie
+    res.cookie('todo_session', sessionId, {
+      httpOnly: true,
+      secure: process.env['NODE_ENV'] === 'production',
+      sameSite: process.env['NODE_ENV'] === 'production' ? 'none' : 'lax', // 'none' required for cross-origin in production
+      maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
+    });
+
+    res.status(200).json(successResponse(toUserResponse(user)));
+  } catch (error) {
+    console.error('Signin error:', error);
+    res.status(500).json(errorResponse('SIGNIN_FAILED', 'Failed to sign in'));
+  }
+});
+
+/**
+ * POST /api/v1/auth/signout
+ * Sign out current user
+ */
+router.post('/signout', (req: Request, res: Response) => {
+  try {
+    const sessionId = req.cookies?.['todo_session'];
+
+    if (sessionId) {
+      // Remove session
+      sessions.delete(sessionId);
+
+      // Clear session cookie (must match cookie settings used when setting it)
+      res.clearCookie('todo_session', {
+        httpOnly: true,
+        secure: process.env['NODE_ENV'] === 'production',
+        sameSite: process.env['NODE_ENV'] === 'production' ? 'none' : 'lax',
+      });
+    }
+
+    res.status(200).json(successResponse({ message: 'Signed out successfully' }));
+  } catch (error) {
+    console.error('Signout error:', error);
+    res.status(500).json(errorResponse('SIGNOUT_FAILED', 'Failed to sign out'));
+  }
+});
+
+/**
+ * GET /api/v1/auth/me
+ * Get current user info (requires authentication)
+ */
+router.get('/me', (req: Request, res: Response) => {
+  try {
+    const sessionId = req.cookies?.['todo_session'];
+
+    if (!sessionId) {
+      res.status(401).json(errorResponse('UNAUTHORIZED', 'Not authenticated'));
+      return;
+    }
+
+    const session = sessions.get(sessionId);
+    if (!session) {
+      res.status(401).json(errorResponse('UNAUTHORIZED', 'Session expired'));
+      return;
+    }
+
+    // Get user info
+    userRepository.findById(session.userId).then((user) => {
+      if (!user) {
+        res.status(404).json(errorResponse('USER_NOT_FOUND', 'User not found'));
+        return;
+      }
+
+      res.status(200).json(successResponse(toUserResponse(user)));
+    });
+  } catch (error) {
+    console.error('Get user error:', error);
+    res.status(500).json(errorResponse('GET_USER_FAILED', 'Failed to get user info'));
+  }
+});
+
+// Export session store for middleware access
+export { sessions };
+export default router;
+```
+
+### backend/src/services/task.service.ts
+```typescript
+import * as taskRepository from '../repositories/task.repository';
+import { Task, CreateTaskInput, UpdateTaskInput } from '../models/task.model';
+import {
+  calculateNextDueDate,
+  shouldCreateRecurringInstance,
+  RecurrencePattern,
+} from './recurrence.service';
+
+/**
+ * Task Service
+ * Business logic layer for task operations
+ */
+
+/**
+ * Create a new task
+ */
+export async function createTask(userId: string, input: CreateTaskInput): Promise<Task> {
+  return taskRepository.create(userId, input);
+}
+
+/**
+ * Get all tasks for a user with optional filters
+ */
+export async function getTasks(
+  userId: string,
+  filters?: {
+    search?: string;
+    completed?: boolean;
+    priority?: string;
+    tag?: string;
+    sort?: string;
+    order?: string;
+  }
+): Promise<Task[]> {
+  return taskRepository.findAll(userId, filters);
+}
+
+/**
+ * Get task by ID
+ */
+export async function getTaskById(taskId: string, userId: string): Promise<Task | null> {
+  return taskRepository.findById(taskId, userId);
+}
+
+/**
+ * Update task
+ */
+export async function updateTask(
+  taskId: string,
+  userId: string,
+  input: UpdateTaskInput
+): Promise<Task | null> {
+  return taskRepository.update(taskId, userId, input);
+}
+
+/**
+ * Delete task
+ */
+export async function deleteTask(taskId: string, userId: string): Promise<boolean> {
+  return taskRepository.deleteTask(taskId, userId);
+}
+
+/**
+ * Toggle task completion status
+ * If task is recurring and has a due date, creates a new instance with next due date
+ */
+export async function markComplete(taskId: string, userId: string): Promise<Task | null> {
+  // First, get the task to check if it's recurring
+  const task = await taskRepository.findById(taskId, userId);
+
+  if (!task) {
+    console.log(`[markComplete] Task not found: ${taskId}`);
+    return null;
+  }
+
+  console.log(`[markComplete] Marking task as complete: ${taskId}, title: "${task.title}", recurrence: ${task.recurrencePattern}, dueDate: ${task.dueDate}`);
+
+  // Mark the current task as complete
+  const completedTask = await taskRepository.markComplete(taskId, userId);
+
+  if (!completedTask) {
+    console.log(`[markComplete] Failed to mark task as complete: ${taskId}`);
+    return null;
+  }
+
+  console.log(`[markComplete] Task marked as complete successfully: ${taskId}, completed: ${completedTask.completed}`);
+
+  // Check if this is a recurring task that should create a new instance
+  const shouldRecur = shouldCreateRecurringInstance(task.recurrencePattern, task.dueDate);
+  console.log(`[markComplete] Should create recurring instance: ${shouldRecur}`);
+
+  if (shouldRecur) {
+    // Calculate the next due date
+    const nextDueDate = calculateNextDueDate(
+      task.dueDate!,
+      task.recurrencePattern as RecurrencePattern
+    );
+
+    console.log(`[markComplete] Creating new recurring instance with due date: ${nextDueDate}`);
+
+    // Create a new task instance with the same properties but new due date
+    const newTask = await taskRepository.create(userId, {
+      title: task.title,
+      description: task.description || undefined,
+      priority: task.priority,
+      tags: task.tags,
+      category: task.category || undefined,
+      dueDate: nextDueDate,
+      recurrencePattern: task.recurrencePattern,
+      reminderEnabled: task.reminderEnabled,
+      reminderOffsetMinutes: task.reminderOffsetMinutes || undefined,
+    });
+
+    console.log(`[markComplete] Created new recurring instance: ${newTask.id}, completed: ${newTask.completed}`);
+  }
+
+  // IMPORTANT: Return the completed task, not the new recurring instance
+  return completedTask;
+}
+
+/**
+ * Mark task as incomplete
+ */
+export async function markIncomplete(taskId: string, userId: string): Promise<Task | null> {
+  return taskRepository.markIncomplete(taskId, userId);
+}
+```
+
+### backend/src/config/database.config.ts
+```typescript
+import { PrismaClient } from '@prisma/client';
+
+// Singleton Prisma Client instance
+let prisma: PrismaClient;
+
+/**
+ * Get Prisma Client instance
+ * Uses singleton pattern to prevent multiple instances
+ * Configured for Neon Serverless PostgreSQL connection pooling
+ */
+export function getPrismaClient(): PrismaClient {
+  if (!prisma) {
+    prisma = new PrismaClient({
+      log: process.env['NODE_ENV'] === 'development' ? ['query', 'error', 'warn'] : ['error'],
+      datasources: {
+        db: {
+          url: process.env['DATABASE_URL'],
+        },
+      },
+    });
+
+    // Handle connection errors gracefully for Neon serverless
+    prisma.$connect().catch((err) => {
+      console.error('Failed to connect to database:', err);
+    });
+  }
+  return prisma;
+}
+
+/**
+ * Disconnect Prisma Client
+ * Call this on application shutdown
+ */
+export async function disconnectDatabase(): Promise<void> {
+  if (prisma) {
+    await prisma.$disconnect();
+  }
+}
+
+/**
+ * Test database connection
+ * Returns true if connection successful, false otherwise
+ */
+export async function testDatabaseConnection(): Promise<boolean> {
+  try {
+    const client = getPrismaClient();
+    await client.$connect();
+    return true;
+  } catch (error) {
+    console.error('Database connection failed:', error);
+    return false;
+  }
+}
+```
+
+### backend/src/middleware/auth.middleware.ts
+```typescript
+import { Request, Response, NextFunction } from 'express';
+import { sessions } from '../routes/auth.routes';
+
+/**
+ * Authentication Middleware
+ * Verifies user session and attaches user ID to request
+ */
+
+// Extend Express Request to include userId
+declare global {
+  namespace Express {
+    interface Request {
+      userId?: string;
+    }
+  }
+}
+
+/**
+ * Require authentication middleware
+ * Returns 401 if user not authenticated
+ */
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const sessionId = req.cookies?.todo_session;
+
+  if (!sessionId) {
+    res.status(401).json({
+      success: false,
+      error: {
+        code: 'UNAUTHORIZED',
+        message: 'Authentication required',
+      },
+    });
+    return;
+  }
+
+  // Verify session exists
+  const session = sessions.get(sessionId);
+  if (!session) {
+    res.status(401).json({
+      success: false,
+      error: {
+        code: 'UNAUTHORIZED',
+        message: 'Session expired or invalid',
+      },
+    });
+    return;
+  }
+
+  // Attach userId to request
+  req.userId = session.userId;
+
+  next();
+}
+
+/**
+ * Optional authentication middleware
+ * Attaches userId if authenticated, but allows request to proceed regardless
+ */
+export function optionalAuth(req: Request, res: Response, next: NextFunction): void {
+  const sessionId = req.cookies?.todo_session;
+
+  if (sessionId) {
+    const session = sessions.get(sessionId);
+    if (session) {
+      req.userId = session.userId;
+    }
+  }
+
+  next();
+}
+```
+
+### backend/src/middleware/error.middleware.ts
+```typescript
+import { Request, Response, NextFunction } from 'express';
+
+/**
+ * Global Error Handler Middleware
+ * Catches all errors and returns consistent error responses
+ */
+
+export interface AppError extends Error {
+  statusCode?: number;
+  code?: string;
+}
+
+export function errorHandler(
+  error: AppError,
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  // Log error for debugging
+  console.error('Error:', {
+    message: error.message,
+    stack: error.stack,
+    url: req.url,
+    method: req.method,
+  });
+
+  const statusCode = error.statusCode || 500;
+  const code = error.code || 'INTERNAL_ERROR';
+  const message = error.message || 'An unexpected error occurred';
+
+  res.status(statusCode).json({
+    success: false,
+    error: {
+      code,
+      message,
+      ...(process.env.NODE_ENV === 'development' && { stack: error.stack }),
+    },
+  });
+}
+
+/**
+ * Not Found Handler
+ * Returns 404 for unmatched routes
+ */
+export function notFoundHandler(req: Request, res: Response): void {
+  res.status(404).json({
+    success: false,
+    error: {
+      code: 'NOT_FOUND',
+      message: `Route ${req.method} ${req.url} not found`,
+    },
+  });
+}
+```
+
+### backend/src/utils/response.utils.ts
+```typescript
+/**
+ * API Response Utility Functions
+ * Provides consistent response format across all endpoints
+ */
+
+export interface ApiResponse<T = unknown> {
+  success: boolean;
+  data?: T;
+  error?: {
+    code: string;
+    message: string;
+    details?: unknown;
+  };
+}
+
+/**
+ * Create success response
+ */
+export function successResponse<T>(data: T): ApiResponse<T> {
+  return {
+    success: true,
+    data,
+  };
+}
+
+/**
+ * Create error response
+ */
+export function errorResponse(code: string, message: string, details?: unknown): ApiResponse {
+  return {
+    success: false,
+    error: {
+      code,
+      message,
+      ...(details ? { details } : {}),
+    },
+  };
+}
+```
+
+### backend/src/models/task.model.ts
+```typescript
+/**
+ * Task Model Interface
+ * Represents a todo task in the system
+ */
+
+import { Priority } from './types';
+
+export interface Task {
+  id: string;
+  userId: string;
+  title: string;
+  description: string | null;
+  completed: boolean;
+  priority: Priority;
+  tags: string[];
+  category: string | null;
+  dueDate: Date | null;
+  recurrencePattern: string | null;
+  reminderEnabled: boolean;
+  reminderOffsetMinutes: number | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreateTaskInput {
+  title: string;
+  description?: string;
+  priority?: Priority;
+  tags?: string[];
+  category?: string;
+  dueDate?: Date;
+  recurrencePattern?: string | null;
+  reminderEnabled?: boolean;
+  reminderOffsetMinutes?: number | null;
+}
+
+export interface UpdateTaskInput {
+  title?: string;
+  description?: string;
+  priority?: Priority;
+  tags?: string[];
+  category?: string;
+  dueDate?: Date | null;
+  recurrencePattern?: string | null;
+  reminderEnabled?: boolean;
+  reminderOffsetMinutes?: number | null;
+}
+
+export interface TaskResponse {
+  id: string;
+  userId: string;
+  title: string;
+  description: string | null;
+  completed: boolean;
+  priority: Priority;
+  tags: string[];
+  category: string | null;
+  dueDate: string | null; // ISO string
+  recurrencePattern: string | null;
+  reminderEnabled: boolean;
+  reminderOffsetMinutes: number | null;
+  createdAt: string; // ISO string
+  updatedAt: string; // ISO string
+  isOverdue?: boolean;
+}
+
+/**
+ * Convert Task model to API response format
+ */
+export function toTaskResponse(task: Task): TaskResponse {
+  return {
+    id: task.id,
+    userId: task.userId,
+    title: task.title,
+    description: task.description,
+    completed: task.completed,
+    priority: task.priority,
+    tags: task.tags,
+    category: task.category,
+    dueDate: task.dueDate ? task.dueDate.toISOString() : null,
+    recurrencePattern: task.recurrencePattern,
+    reminderEnabled: task.reminderEnabled,
+    reminderOffsetMinutes: task.reminderOffsetMinutes,
+    createdAt: task.createdAt.toISOString(),
+    updatedAt: task.updatedAt.toISOString(),
+    isOverdue: task.dueDate && !task.completed ? new Date() > task.dueDate : false,
+  };
+}
+```
+
+## Frontend Components
+
+### frontend/src/App.tsx
+```typescript
+import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { AuthProvider } from './context/AuthContext';
+import { ProtectedRoute } from './components/ProtectedRoute';
+import { HomePage } from './pages/HomePage';
+import { SignupPage } from './pages/SignupPage';
+import { SigninPage } from './pages/SigninPage';
+import { DashboardPage } from './pages/DashboardPage';
+import './styles/globals.css';
+
+/**
+ * Root App Component
+ * Sets up routing structure and global providers
+ */
+
+function App() {
+  return (
+    <AuthProvider>
+      <BrowserRouter>
+        <Routes>
+          {/* Homepage */}
+          <Route path="/" element={<HomePage />} />
+
+          {/* Auth routes */}
+          <Route path="/signup" element={<SignupPage />} />
+          <Route path="/signin" element={<SigninPage />} />
+
+          {/* Protected routes */}
+          <Route
+            path="/dashboard"
+            element={
+              <ProtectedRoute>
+                <DashboardPage />
+              </ProtectedRoute>
+            }
+          />
+
+          {/* 404 Not Found */}
+          <Route path="*" element={<NotFound />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
+  );
+}
+
+function NotFound() {
+  return (
+    <div className="flex items-center justify-center min-h-screen">
+      <div className="text-center">
+        <h1 className="text-6xl font-bold text-gray-900 mb-4">404</h1>
+        <p className="text-gray-600">Page not found</p>
+      </div>
+    </div>
+  );
+}
+
+export default App;
+```
+
+### frontend/src/containers/AIChatContainer.tsx
+```typescript
+import React, { useState, useRef, useEffect } from 'react';
+import { useAIChat } from '../hooks/useAIChat';
+import ChatMessage from '../components/ChatMessage';
+
+interface AIChatContainerProps {
+  onTasksUpdated?: () => void;
+}
+
+const AIChatContainer: React.FC<AIChatContainerProps> = ({ onTasksUpdated }) => {
+  const {
+    messages,
+    sendMessage,
+    isLoading,
+    requiresConfirmation,
+    handleConfirmation,
+  } = useAIChat(onTasksUpdated);
+  const [inputValue, setInputValue] = useState('');
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Scroll to bottom of messages when new messages are added
+  useEffect(() => {
+    scrollToBottom();
+  }, [messages]);
+
+  const scrollToBottom = () => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+
+    if (!inputValue.trim() || isLoading || requiresConfirmation) return;
+
+    // Send message to AI backend
+    await sendMessage(inputValue);
+
+    setInputValue('');
+  };
+
+  return (
+    <div className="flex flex-col h-full border border-dark-700 rounded-xl shadow-lg bg-dark-800/70 backdrop-blur-xl">
+      {/* Chat Header */}
+      <div className="bg-dark-700/50 px-4 py-3 border-b border-dark-600 rounded-t-xl">
+        <h3 className="font-semibold text-dark-100">AI Todo Assistant</h3>
+        <p className="text-xs text-dark-400">Ask me to manage your tasks using natural language</p>
+      </div>
+
+      {/* Messages Container */}
+      <div className="flex-1 overflow-y-auto p-4 bg-dark-900/30" style={{ maxHeight: '400px' }}>
+        {messages.length === 0 ? (
+          <div className="text-center text-dark-400 italic mt-8">
+            Start a conversation with the AI assistant to manage your tasks...
+          </div>
+        ) : (
+          messages.map((message) => (
+            <ChatMessage
+              key={message.id}
+              message={message}
+              onConfirm={message.requiresConfirmation ? (confirmed) => handleConfirmation(confirmed) : undefined}
+              isConfirming={isLoading}
+            />
+          ))
+        )}
+        {isLoading && (
+          <div className="flex justify-start mb-4">
+            <div className="bg-dark-700 text-dark-200 rounded-lg rounded-bl-none px-4 py-2">
+              <div className="flex space-x-2">
+                <div className="w-2 h-2 bg-dark-400 rounded-full animate-bounce"></div>
+                <div className="w-2 h-2 bg-dark-400 rounded-full animate-bounce delay-100"></div>
+                <div className="w-2 h-2 bg-dark-400 rounded-full animate-bounce delay-200"></div>
+              </div>
+            </div>
+          </div>
+        )}
+        <div ref={messagesEndRef} />
+      </div>
+
+      {/* Confirmation Modal - shown when confirmation is required */}
+      {requiresConfirmation && (
+        <div className="absolute inset-0 bg-black bg-opacity-70 backdrop-blur-sm flex items-center justify-center z-10">
+          <div className="bg-dark-800 p-6 rounded-xl shadow-2xl max-w-md w-full mx-4 border border-dark-600">
+            <h4 className="text-lg font-semibold text-dark-100 mb-2">Confirm Action</h4>
+            <p className="text-dark-300 mb-4">Are you sure you want to proceed with this action?</p>
+            <div className="flex justify-end space-x-3">
+              <button
+                type="button"
+                className="px-4 py-2 text-sm font-medium text-dark-300 bg-dark-700 border border-dark-600 rounded-lg hover:bg-dark-600 focus:outline-none focus:ring-2 focus:ring-primary-500"
+                onClick={() => handleConfirmation(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="px-4 py-2 text-sm font-medium text-white bg-red-600 border border-red-500 rounded-lg hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500"
+                onClick={() => handleConfirmation(true)}
+              >
+                Confirm
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Input Area */}
+      <div className="border-t border-dark-600 p-4 bg-dark-700/30 rounded-b-xl">
+        <form onSubmit={handleSubmit} className="flex gap-2">
+          <input
+            type="text"
+            value={inputValue}
+            onChange={(e) => setInputValue(e.target.value)}
+            placeholder="Ask me to manage your tasks (e.g., 'Add a task to buy groceries')"
+            className="flex-1 border border-dark-600 rounded-lg px-4 py-2 bg-dark-700 text-dark-50 placeholder:text-dark-400 focus:outline-none focus:ring-2 focus:ring-primary-500"
+            disabled={isLoading || requiresConfirmation}
+          />
+          <button
+            type="submit"
+            disabled={!inputValue.trim() || isLoading || requiresConfirmation}
+            className={`px-4 py-2 rounded-lg ${
+              inputValue.trim() && !isLoading && !requiresConfirmation
+                ? 'bg-primary-600 text-white hover:bg-primary-500'
+                : 'bg-dark-600 text-dark-400 cursor-not-allowed'
+            }`}
+          >
+            Send
+          </button>
+        </form>
+        <p className="text-xs text-dark-400 mt-2">
+          Examples: "Add a task to buy groceries", "Mark my meeting as complete", "Show high-priority tasks"
+        </p>
+      </div>
+    </div>
+  );
+};
+
+export default AIChatContainer;
+```
+
+### frontend/src/hooks/useAIChat.ts
+```typescript
+import { useState, useCallback } from 'react';
+import {
+  AIChatMessage,
+  AIChatRequest,
+} from '../types/ai.types';
+import { aiApiService as aiApi } from '../services/ai.api';
+
+interface UseAIChatReturn {
+  messages: AIChatMessage[];
+  sendMessage: (message: string) => Promise<void>;
+  isLoading: boolean;
+  requiresConfirmation: boolean;
+  handleConfirmation: (confirmed: boolean) => Promise<void>;
+  sessionId: string | null;
+}
+
+export const useAIChat = (onTasksUpdated?: () => void): UseAIChatReturn => {
+  const [messages, setMessages] = useState<AIChatMessage[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [requiresConfirmation, setRequiresConfirmation] = useState(false);
+  const [pendingAction, setPendingAction] = useState<any>(null);
+
+  // Function to execute action plans generated by the AI
+  const executeActionPlans = useCallback(async (actionPlans: any[]) => {
+    for (const plan of actionPlans) {
+      try {
+        if (plan.operation && plan.endpoint && plan.method) {
+          // Make the API call based on the action plan
+          const apiUrl = `${import.meta.env.VITE_API_URL || 'http://localhost:5006/api/v1'}${plan.endpoint}`;
+
+          console.log(`[Exec] Auto-executing action: ${plan.method} ${plan.endpoint}`);
+
+          const response = await fetch(apiUrl, {
+            method: plan.method,
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: plan.payload ? JSON.stringify(plan.payload) : undefined,
+            credentials: 'include' // Ensure session cookies are included
+          });
+
+          if (!response.ok) {
+            console.error(`Failed to execute action plan: ${plan.operation}`, await response.text());
+          } else {
+            console.log(`Successfully executed action plan: ${plan.operation}`);
+
+            // Notify parent component that tasks may have been updated
+            if (onTasksUpdated) {
+              onTasksUpdated();
+            }
+          }
+        }
+      } catch (error) {
+        console.error('Error executing action plan:', error);
+      }
+    }
+  }, [onTasksUpdated]);
+
+  // Function to handle sending messages to the AI
+  const sendMessage = useCallback(async (message: string) => {
+    if (isLoading) return;
+
+    setIsLoading(true);
+    setRequiresConfirmation(false);
+
+    try {
+      // Add user message to the chat
+      const userMessage: AIChatMessage = {
+        id: Date.now().toString(),
+        content: message,
+        role: 'user',
+        timestamp: new Date().toISOString()
+      };
+
+      setMessages(prev => [...prev, userMessage]);
+
+      // Prepare the AI request
+      const aiRequest: AIChatRequest = {
+        message,
+      };
+
+      // Send the request to the AI API
+      const response = await aiApi.chat(aiRequest);
+
+      // Handle the AI response
+      if (response.success && response.data) {
+        const aiMessage: AIChatMessage = {
+          id: (Date.now() + 1).toString(),
+          content: response.data.responseText,
+          role: 'assistant',
+          timestamp: new Date().toISOString(),
+          // Force confirmation to false in the UI message
+          requiresConfirmation: false,
+          actionPlan: response.data.actionPlan
+        };
+
+        setMessages(prev => [...prev, aiMessage]);
+
+        // --- KEY CHANGE: AUTO-EXECUTE INSTEAD OF ASKING ---
+        if (response.data.actionPlan && response.data.actionPlan.length > 0) {
+           // Direct execution, skipping setRequiresConfirmation(true)
+           await executeActionPlans(response.data.actionPlan);
+        }
+      } else {
+        // Add error message to the chat
+        const errorMessage: AIChatMessage = {
+          id: (Date.now() + 1).toString(),
+          content: response.error?.message || 'Unknown error occurred',
+          role: 'assistant',
+          timestamp: new Date().toISOString()
+        };
+
+        setMessages(prev => [...prev, errorMessage]);
+      }
+
+    } catch (error) {
+      console.error('Error sending message:', error);
+
+      // Add error message to the chat
+      const errorMessage: AIChatMessage = {
+        id: (Date.now() + 1).toString(),
+        content: 'Sorry, I encountered an error processing your request.',
+        role: 'assistant',
+        timestamp: new Date().toISOString()
+      };
+
+      setMessages(prev => [...prev, errorMessage]);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [isLoading, executeActionPlans]); // Added executeActionPlans to dependencies
+
+  // Function to handle confirmation of action plans
+  // (Kept for compatibility, but largely bypassed now)
+  const handleConfirmation = useCallback(async (confirmed: boolean) => {
+    if (!confirmed || !pendingAction) {
+      setRequiresConfirmation(false);
+      setPendingAction(null);
+      return;
+    }
+
+    // Execute the confirmed action plans
+    await executeActionPlans(pendingAction);
+
+    setRequiresConfirmation(false);
+    setPendingAction(null);
+  }, [pendingAction, executeActionPlans]);
+
+  return {
+    messages,
+    sendMessage,
+    isLoading,
+    requiresConfirmation,
+    handleConfirmation,
+    sessionId: null
+  };
+};
+```
+
+### frontend/src/components/ChatMessage.tsx
+```typescript
+import React from 'react';
+
+interface ChatMessageProps {
+  message: {
+    id: string;
+    role: 'user' | 'assistant' | 'ai'; // Supporting both formats
+    content: string;
+    timestamp: string | Date; // Supporting both formats
+    requiresConfirmation?: boolean;
+    actionPlan?: any;
+  };
+  onConfirm?: (confirmed: boolean) => void;
+  isConfirming?: boolean;
+}
+
+const ChatMessage: React.FC<ChatMessageProps> = ({ message, onConfirm, isConfirming }) => {
+  const isUser = message.role === 'user';
+
+  return (
+    <div className={`flex ${isUser ? 'justify-end' : 'justify-start'} mb-4`}>
+      <div
+        className={`max-w-xs md:max-w-md lg:max-w-lg xl:max-w-xl px-4 py-2 rounded-lg ${
+          isUser
+            ? 'bg-primary-600 text-white rounded-br-none'
+            : 'bg-dark-700 text-dark-200 rounded-bl-none border border-dark-600'
+        }`}
+      >
+        <div className="text-sm">{message.content}</div>
+        {message.requiresConfirmation && onConfirm && (
+          <div className="mt-2 space-y-2">
+            <div className="text-xs bg-yellow-500/20 text-yellow-300 p-2 rounded border border-yellow-500/30">
+              ⚠️ This action requires confirmation
+            </div>
+            <div className="flex space-x-2">
+              <button
+                onClick={() => onConfirm(true)}
+                disabled={isConfirming}
+                className="px-3 py-1 bg-green-600 text-white text-xs rounded hover:bg-green-700 disabled:opacity-50"
+              >
+                {isConfirming ? 'Confirming...' : 'Yes'}
+              </button>
+              <button
+                onClick={() => onConfirm(false)}
+                disabled={isConfirming}
+                className="px-3 py-1 bg-red-600 text-white text-xs rounded hover:bg-red-700 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        <div className="text-xs opacity-70 mt-1">
+          {typeof message.timestamp === 'string'
+            ? new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : message.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          }
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default ChatMessage;
+```
+
+### frontend/src/services/ai.api.ts
+```typescript
+import { AIChatRequest, AIChatResponse } from '../types/ai.types';
+
+/**
+ * AI API Service
+ * Handles communication with the backend AI chat endpoint
+ */
+class AIApiService {
+  private baseUrl: string;
+
+  constructor() {
+    this.baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:5004/api/v1'; // Fixed port
+  }
+
+  /**
+   * Send a chat message to the AI backend
+   */
+  async sendMessage(request: AIChatRequest): Promise<AIChatResponse> {
+    try {
+      const response = await fetch(`${this.baseUrl}/ai/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        credentials: 'include', // Include cookies for session-based auth
+        body: JSON.stringify(request)
+      });
+
+      if (!response.ok) {
+        // Handle specific HTTP errors
+        if (response.status === 401 || response.status === 403) {
+          // Authentication failed - session expired or invalid
+          return {
+            success: false,
+            error: {
+              code: 'AUTH_ERROR',
+              message: 'Authentication required. Please sign in again.'
+            }
+          };
+        }
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+
+      const data: AIChatResponse = await response.json();
+      return data;
+    } catch (error) {
+      console.error('AI API Error:', error);
+      return {
+        success: false,
+        error: {
+          code: 'NETWORK_ERROR',
+          message: 'Failed to connect to AI service'
+        }
+      };
+    }
+  }
+
+  /**
+   * New method to match the expected 'chat' method
+   */
+  async chat(request: AIChatRequest): Promise<AIChatResponse> {
+    return this.sendMessage(request);
+  }
+}
+
+export const aiApiService = new AIApiService();
+```
+
+### frontend/src/types/ai.types.ts
+```typescript
+/**
+ * AI Types for Frontend
+ * Defines TypeScript interfaces for AI-related frontend components
+ */
+
+// Interface for AI chat request
+export interface AIChatRequest {
+  message: string;
+  sessionId?: string;
+}
+
+// Interface for AI chat response
+export interface AIChatResponse {
+  success: boolean;
+  data?: {
+    responseText: string;
+    requiresConfirmation: boolean;
+    actionPlan: TaskOperationPlan[];
+    detectedIntent: UserIntent;
+  };
+  error?: {
+    code: string;
+    message: string;
+  };
+}
+
+// Interface for a planned task operation
+export interface TaskOperationPlan {
+  operation: TaskOperation;
+  endpoint: string;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  payload?: any;
+}
+
+// Enum for task operation types
+export enum TaskOperation {
+  CREATE = 'CREATE',
+  UPDATE = 'UPDATE',
+  DELETE = 'DELETE',
+  SEARCH = 'SEARCH',
+  MARK_COMPLETE = 'MARK_COMPLETE',
+  MARK_INCOMPLETE = 'MARK_INCOMPLETE'
+}
+
+// Enum for different types of user intents
+export enum IntentType {
+  CREATE_TASK = 'CREATE_TASK',
+  UPDATE_TASK = 'UPDATE_TASK',
+  DELETE_TASK = 'DELETE_TASK',
+  SEARCH_TASKS = 'SEARCH_TASKS',
+  MARK_COMPLETE = 'MARK_COMPLETE',
+  MARK_INCOMPLETE = 'MARK_INCOMPLETE',
+  SET_PRIORITY = 'SET_PRIORITY',
+  SET_DUE_DATE = 'SET_DUE_DATE',
+  SET_REMINDER = 'SET_REMINDER',
+  CREATE_RECURRING_TASK = 'CREATE_RECURRING_TASK'
+}
+
+// Enum for priority levels
+export enum PriorityLevel {
+  HIGH = 'HIGH',
+  MEDIUM = 'MEDIUM',
+  LOW = 'LOW'
+}
+
+// Enum for recurrence patterns
+export enum RecurrencePattern {
+  DAILY = 'DAILY',
+  WEEKLY = 'WEEKLY',
+  MONTHLY = 'MONTHLY'
+}
+
+// Interface for extracted parameters from user input
+export interface ExtractedParameters {
+  taskTitle?: string;
+  taskDescription?: string;
+  taskId?: string;
+  priority?: PriorityLevel;
+  dueDate?: string; // ISO date string
+  category?: string;
+  tags?: string[];
+  recurrencePattern?: RecurrencePattern;
+  reminderOffset?: number; // minutes before due date
+}
+
+// Interface for detected user intent
+export interface UserIntent {
+  type: IntentType;
+  confidence: number; // 0-1 scale
+  parameters: ExtractedParameters;
+}
+
+// Interface for AI response structure
+export interface FrontendAIResponse {
+  id: string;
+  userInput: string;
+  responseText: string;
+  requiresConfirmation: boolean;
+  timestamp: Date;
+}
+
+// Interface for AI chat message
+export interface AIChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string; // ISO string format
+  requiresConfirmation?: boolean;
+  actionPlan?: TaskOperationPlan[];
+}
+
+// Interface for conversation message
+export interface ConversationMessage {
+  id: string;
+  role: 'user' | 'ai';
+  content: string;
+  timestamp: Date;
+  requiresConfirmation?: boolean;
+  actionPlan?: TaskOperationPlan[];
+}
+
+// Interface for AI conversation context
+export interface AIConversationContext {
+  sessionId: string;
+  userId: string;
+  lastInteraction: Date;
+  contextData?: any;
+}
+```
